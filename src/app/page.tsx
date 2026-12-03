@@ -1,8 +1,8 @@
 import Link from "next/link";
-import { Mic, Plus } from "lucide-react";
+import { Plus } from "lucide-react";
 import { AppHeader } from "@/components/AppHeader";
+import { MeetingDashboard } from "@/components/MeetingDashboard";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
 
 export default function HomePage() {
   return (
@@ -25,21 +25,7 @@ export default function HomePage() {
           </Button>
         </div>
 
-        <Card className="border-border bg-card">
-          <CardContent className="flex flex-col items-center justify-center gap-3 py-16 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-primary/15 text-primary">
-              <Mic className="h-6 w-6" />
-            </div>
-            <h2 className="text-base font-medium">No meetings recorded yet</h2>
-            <p className="max-w-md text-sm text-muted-foreground">
-              Start a new meeting to capture microphone or browser tab audio
-              with real-time speaker diarization.
-            </p>
-            <Button asChild variant="secondary" className="mt-2 rounded-xl">
-              <Link href="/meetings/new">Start your first meeting</Link>
-            </Button>
-          </CardContent>
-        </Card>
+        <MeetingDashboard />
       </main>
     </div>
   );
