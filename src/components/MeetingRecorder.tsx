@@ -21,22 +21,12 @@ import {
   useMeetingRecorder,
   type AudioSourceMode,
 } from "@/hooks/useMeetingRecorder";
-import { formatDurationSeconds, formatTimestampMs } from "@/lib/format";
+import {
+  formatDurationSeconds,
+  formatTimestampMs,
+  speakerBadgeClass,
+} from "@/lib/format";
 import type { TranscriptSegment } from "@/lib/transcript";
-
-const SPEAKER_BADGE_COLORS = [
-  "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
-  "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
-  "bg-amber-500/15 text-amber-300 border-amber-500/30",
-  "bg-sky-500/15 text-sky-300 border-sky-500/30",
-  "bg-rose-500/15 text-rose-300 border-rose-500/30",
-];
-
-function speakerBadgeClass(speaker: string): string {
-  const match = /\d+/.exec(speaker);
-  const idx = match ? Math.max(0, Number(match[0]) - 1) : 0;
-  return SPEAKER_BADGE_COLORS[idx % SPEAKER_BADGE_COLORS.length];
-}
 
 interface PendingSave {
   meetingId: string | null;

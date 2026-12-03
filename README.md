@@ -1,36 +1,87 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Meetrix AI
 
-## Getting Started
+*Every Meeting. Every Insight. One Platform.*
 
-First, run the development server:
+Meetrix AI captures live microphone and browser tab audio, streams it directly from the browser to Deepgram for real-time speaker-diarized transcription, and extracts a structured summary, decisions, and action items with Gemini Flash.
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+## Features
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+- **Live audio capture**: Record from your microphone or mix microphone + browser tab audio (`getDisplayMedia` + Web Audio API) in desktop Chrome or Edge.
+- **Real-time speaker diarization**: Streams 250 ms chunks to Deepgram (`nova-3`, `diarize_model=latest`) using short-lived JWTs minted on the server via `/v1/auth/grant`.
+- **Resilient streaming**: Automatic WebSocket + MediaRecorder reconnect with continuous timestamps, plus audio flush (`Finalize`) on Stop.
+- **Structured AI notes**: Single Gemini structured-JSON call validated with Zod (`title`, `summary`, `decisions`, `actions` with `task`, `owner`, `deadline`), with one-click retry on failure.
+- **Private dashboard & shareable links**: Anonymous `httpOnly` owner cookie scopes your meetings; generate a 32-byte random `noindex` read-only `/share/[token]` link.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Tech Stack
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+- **Framework**: Next.js (App Router), React, TypeScript (strict)
+- **Styling**: Tailwind CSS, shadcn/ui, Lucide icons
+- **Speech-to-Text**: Deepgram Streaming WebSocket (`nova-3`, `diarize_model=latest`)
+- **AI Analysis**: Google Gemini Flash (`@google/genai`) + Zod
+- **Database**: Neon Postgres + Drizzle ORM
 
-## Learn More
+## Prerequisites
 
-To learn more about Next.js, take a look at the following resources:
+- Node.js 20+
+- Desktop Chrome or Edge (for `getDisplayMedia` tab audio sharing)
+- A [Deepgram API key](https://console.deepgram.com/) with **Member** or **Administrator** role (required to mint temporary tokens via `/v1/auth/grant`)
+- A [Google Gemini API key](https://aistudio.google.com/apikey)
+- A [Neon Postgres](https://neon.tech/) database URL
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+> **Privacy note**: On the Gemini API free tier, submitted text may be used to improve Google's products. Do not record sensitive or confidential meetings when using a free-tier key. Always inform meeting participants before recording.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Local Setup
 
-## Deploy on Vercel
+1. Install dependencies:
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+   ```bash
+   npm install
+   ```
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+2. Create `.env.local` from `.env.example` and fill in your keys:
+
+   ```bash
+   cp .env.example .env.local
+   ```
+
+   ```env
+   DEEPGRAM_API_KEY=your_deepgram_member_or_admin_key
+   GEMINI_API_KEY=your_gemini_api_key
+   GEMINI_MODEL=gemini-3.8-flash
+   DATABASE_URL=postgresql://user:password@ep-example.us-east-2.aws.neon.tech/neondb?sslmode=require
+   ```
+
+3. Push the Drizzle schema to Neon Postgres:
+
+   ```bash
+   npm run db:push
+   ```
+
+4. Start the development server:
+
+   ```bash
+   npm run dev
+   ```
+
+   Open [http://localhost:3000](http://localhost:3000) in desktop Chrome or Edge.
+
+## Scripts
+
+- `npm run dev` — Start local Next.js dev server (includes live transcript lag readout in the recorder header)
+- `npm run lint` — Run ESLint
+- `npm run typecheck` — Run `tsc --noEmit`
+- `npm run build` — Build production bundle
+- `npm run db:push` — Push Drizzle schema to `DATABASE_URL`
+
+## Deploy to Vercel
+
+1. Push this repository to GitHub (or deploy directly with `npx vercel`).
+2. Add the environment variables from `.env.example` (`DEEPGRAM_API_KEY`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `DATABASE_URL`) in your Vercel project settings.
+3. Run `npm run db:push` against your production Neon database.
+4. Deploy. Because the browser connects directly to Deepgram over WebSockets using short-lived tokens from `POST /api/stt-token`, no custom WebSocket server is required.
+
+## Known Limitations
+
+- Speaker labels (`Speaker 1`, `Speaker 2`, ...) are estimated automatically and may misattribute overlapping speech.
+- Audio is streamed live and never stored on the server.
+- Tab audio sharing requires desktop Chrome or Edge with **Share tab audio** checked in the browser picker.
