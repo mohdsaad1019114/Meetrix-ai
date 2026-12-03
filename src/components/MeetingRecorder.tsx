@@ -1,0 +1,293 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  Mic,
+  Monitor,
+  Radio,
+  Square,
+  Loader2,
+} from "lucide-react";
+import { AppHeader } from "@/components/AppHeader";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  useMeetingRecorder,
+  type AudioSourceMode,
+} from "@/hooks/useMeetingRecorder";
+import { formatDurationSeconds, formatTimestampMs } from "@/lib/format";
+
+const SPEAKER_BADGE_COLORS = [
+  "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
+  "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+  "bg-amber-500/15 text-amber-300 border-amber-500/30",
+  "bg-sky-500/15 text-sky-300 border-sky-500/30",
+  "bg-rose-500/15 text-rose-300 border-rose-500/30",
+];
+
+function speakerBadgeClass(speaker: string): string {
+  const match = /\d+/.exec(speaker);
+  const idx = match ? Math.max(0, Number(match[0]) - 1) : 0;
+  return SPEAKER_BADGE_COLORS[idx % SPEAKER_BADGE_COLORS.length];
+}
+
+export function MeetingRecorder() {
+  const [sourceMode, setSourceMode] = useState<AudioSourceMode>("mic");
+  const [meetingTitle, setMeetingTitle] = useState("");
+  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+
+  const {
+    status,
+    isLive,
+    error,
+    warning,
+    elapsedS,
+    finalSegments,
+    interimSegments,
+    latencyMs,
+    start,
+    stop,
+  } = useMeetingRecorder();
+
+  const isActive =
+    status === "connecting" ||
+    status === "recording" ||
+    status === "reconnecting" ||
+    status === "stopping";
+
+  useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [finalSegments.length, interimSegments.length]);
+
+  const handleToggleRecording = async () => {
+    if (isActive) {
+      await stop();
+    } else {
+      await start(sourceMode);
+    }
+  };
+
+  return (
+    <div className="flex min-h-screen flex-col bg-background">
+      <AppHeader showNewMeeting={false} />
+      <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-6 px-4 py-8 sm:px-6">
+        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">
+              New meeting
+            </h1>
+            <p className="text-sm text-muted-foreground">
+              Choose an audio source and start live speaker-labeled
+              transcription.
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            {process.env.NODE_ENV === "development" && latencyMs !== null ? (
+              <Badge
+                variant="outline"
+                className="font-mono text-xs text-muted-foreground"
+              >
+                Lag: {latencyMs} ms
+              </Badge>
+            ) : null}
+            {isLive ? (
+              <Badge className="gap-1.5 border border-recording/40 bg-recording/15 text-red-300">
+                <span className="h-2 w-2 animate-pulse rounded-full bg-recording" />
+                Live
+              </Badge>
+            ) : status === "reconnecting" ? (
+              <Badge variant="secondary" className="gap-1.5">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                Reconnecting
+              </Badge>
+            ) : null}
+            <span className="rounded-xl border border-border bg-card px-3 py-1.5 font-mono text-sm tabular-nums">
+              {formatDurationSeconds(elapsedS)}
+            </span>
+          </div>
+        </div>
+
+        <Card className="border-border bg-card">
+          <CardContent className="flex flex-col gap-5 pt-6">
+            <div className="grid gap-4 md:grid-cols-[1fr_auto] md:items-end">
+              <div className="flex flex-col gap-2">
+                <label
+                  htmlFor="meeting-title"
+                  className="text-xs font-medium uppercase tracking-wider text-muted-foreground"
+                >
+                  Meeting title (optional — auto-generated on Stop)
+                </label>
+                <input
+                  id="meeting-title"
+                  type="text"
+                  value={meetingTitle}
+                  onChange={(e) => setMeetingTitle(e.target.value)}
+                  disabled={isActive}
+                  placeholder="e.g. Sprint 14 Planning"
+                  className="h-10 rounded-xl border border-border bg-background px-3.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none disabled:opacity-60"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant={sourceMode === "mic" ? "default" : "secondary"}
+                  size="sm"
+                  disabled={isActive}
+                  onClick={() => setSourceMode("mic")}
+                  className="gap-2 rounded-xl"
+                >
+                  <Mic className="h-4 w-4" />
+                  Mic only
+                </Button>
+                <Button
+                  type="button"
+                  variant={sourceMode === "mic_and_tab" ? "default" : "secondary"}
+                  size="sm"
+                  disabled={isActive}
+                  onClick={() => setSourceMode("mic_and_tab")}
+                  className="gap-2 rounded-xl"
+                >
+                  <Monitor className="h-4 w-4" />
+                  Mic + Tab audio
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 border-t border-border pt-4">
+              <p className="text-xs text-muted-foreground">
+                Please inform participants that this meeting is being
+                transcribed. Audio is streamed live and never stored.
+              </p>
+
+              <Button
+                type="button"
+                onClick={handleToggleRecording}
+                disabled={status === "connecting" || status === "stopping"}
+                className={
+                  isActive
+                    ? "min-w-36 gap-2 rounded-xl bg-recording text-white hover:bg-recording/90"
+                    : "min-w-36 gap-2 rounded-xl"
+                }
+              >
+                {status === "connecting" ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Connecting...
+                  </>
+                ) : status === "stopping" ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Finishing...
+                  </>
+                ) : isActive ? (
+                  <>
+                    <Square className="h-4 w-4 fill-current" />
+                    Stop
+                  </>
+                ) : (
+                  <>
+                    <Radio className="h-4 w-4" />
+                    Start recording
+                  </>
+                )}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
+        {error ? (
+          <Alert variant="destructive" className="rounded-xl border-recording/40 bg-recording/10">
+            <AlertCircle className="h-4 w-4" />
+            <AlertTitle>Audio or connection error</AlertTitle>
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        ) : null}
+
+        {warning ? (
+          <Alert className="rounded-xl border-amber-500/40 bg-amber-500/10 text-amber-200">
+            <AlertTriangle className="h-4 w-4 text-amber-300" />
+            <AlertTitle>Warning</AlertTitle>
+            <AlertDescription>{warning}</AlertDescription>
+          </Alert>
+        ) : null}
+
+        <Card className="flex flex-1 flex-col border-border bg-card">
+          <CardHeader className="border-b border-border pb-3">
+            <CardTitle className="flex items-center justify-between text-base font-medium">
+              <span>Live transcript</span>
+              <span className="text-xs font-normal text-muted-foreground">
+                {finalSegments.length} finalized{" "}
+                {finalSegments.length === 1 ? "segment" : "segments"}
+              </span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="flex-1 overflow-y-auto py-4 max-h-[55vh]">
+            {finalSegments.length === 0 && interimSegments.length === 0 ? (
+              <div className="flex flex-col items-center justify-center gap-2 py-16 text-center text-muted-foreground">
+                <Mic className="h-8 w-8 opacity-40" />
+                <p className="text-sm">
+                  {isActive
+                    ? "Listening... start speaking to see live transcript."
+                    : "Press Start recording to begin transcribing."}
+                </p>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-3">
+                {finalSegments.map((seg) => (
+                  <div
+                    key={seg.id}
+                    className="flex flex-col gap-1.5 rounded-xl border border-border/60 bg-background/60 px-4 py-3"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`rounded-md border px-2 py-0.5 text-xs font-medium ${speakerBadgeClass(seg.speaker)}`}
+                      >
+                        {seg.speaker}
+                      </span>
+                      <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                        {formatTimestampMs(seg.start_ms)}
+                      </span>
+                    </div>
+                    <p className="text-sm leading-relaxed text-foreground">
+                      {seg.text}
+                    </p>
+                  </div>
+                ))}
+
+                {interimSegments.map((seg) => (
+                  <div
+                    key={`interim-${seg.id}`}
+                    className="flex flex-col gap-1.5 rounded-xl border border-dashed border-primary/40 bg-primary/5 px-4 py-3"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`rounded-md border px-2 py-0.5 text-xs font-medium ${speakerBadgeClass(seg.speaker)}`}
+                      >
+                        {seg.speaker}
+                      </span>
+                      <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                        {formatTimestampMs(seg.start_ms)}
+                      </span>
+                      <span className="text-[11px] italic text-primary">
+                        listening...
+                      </span>
+                    </div>
+                    <p className="text-sm italic leading-relaxed text-muted-foreground">
+                      {seg.text}
+                    </p>
+                  </div>
+                ))}
+                <div ref={transcriptEndRef} />
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </main>
+    </div>
+  );
+}
