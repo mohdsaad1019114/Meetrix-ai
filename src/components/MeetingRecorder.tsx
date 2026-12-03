@@ -1,14 +1,16 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   AlertCircle,
   AlertTriangle,
+  Loader2,
   Mic,
   Monitor,
   Radio,
+  RotateCcw,
   Square,
-  Loader2,
 } from "lucide-react";
 import { AppHeader } from "@/components/AppHeader";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -20,6 +22,7 @@ import {
   type AudioSourceMode,
 } from "@/hooks/useMeetingRecorder";
 import { formatDurationSeconds, formatTimestampMs } from "@/lib/format";
+import type { TranscriptSegment } from "@/lib/transcript";
 
 const SPEAKER_BADGE_COLORS = [
   "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
@@ -35,9 +38,22 @@ function speakerBadgeClass(speaker: string): string {
   return SPEAKER_BADGE_COLORS[idx % SPEAKER_BADGE_COLORS.length];
 }
 
+interface PendingSave {
+  meetingId: string | null;
+  segments: TranscriptSegment[];
+  durationS: number;
+  title: string;
+}
+
 export function MeetingRecorder() {
+  const router = useRouter();
   const [sourceMode, setSourceMode] = useState<AudioSourceMode>("mic");
   const [meetingTitle, setMeetingTitle] = useState("");
+  const [savingPhase, setSavingPhase] = useState<
+    "idle" | "saving" | "analyzing" | "error"
+  >("idle");
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [pendingSave, setPendingSave] = useState<PendingSave | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
 
   const {
@@ -54,22 +70,107 @@ export function MeetingRecorder() {
     stop,
   } = useMeetingRecorder();
 
-  const isActive =
+  const isRecordingActive =
     status === "connecting" ||
     status === "recording" ||
     status === "reconnecting" ||
     status === "stopping";
+  const isBusy =
+    isRecordingActive ||
+    savingPhase === "saving" ||
+    savingPhase === "analyzing";
 
   useEffect(() => {
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [finalSegments.length, interimSegments.length]);
 
+  const persistAndAnalyze = async (payload: PendingSave) => {
+    setSaveError(null);
+    let meetingId = payload.meetingId;
+
+    try {
+      if (!meetingId) {
+        setSavingPhase("saving");
+        const saveRes = await fetch("/api/meetings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: payload.title.trim() || undefined,
+            duration_s: payload.durationS,
+            segments: payload.segments.map((s) => ({
+              speaker: s.speaker,
+              start_ms: s.start_ms,
+              end_ms: s.end_ms,
+              text: s.text,
+            })),
+          }),
+        });
+        const saveBody = (await saveRes.json().catch(() => ({}))) as {
+          id?: string;
+          error?: string;
+        };
+        if (!saveRes.ok || !saveBody.id) {
+          throw new Error(saveBody.error || "Failed to save transcript.");
+        }
+        meetingId = saveBody.id;
+        setPendingSave({ ...payload, meetingId });
+      }
+
+      setSavingPhase("analyzing");
+      const analyzeRes = await fetch(`/api/meetings/${meetingId}/analyze`, {
+        method: "POST",
+      });
+      const analyzeBody = (await analyzeRes.json().catch(() => ({}))) as {
+        error?: string;
+      };
+      if (!analyzeRes.ok) {
+        throw new Error(
+          analyzeBody.error ||
+            "Transcript saved, but AI note generation failed.",
+        );
+      }
+
+      router.push(`/meetings/${meetingId}`);
+    } catch (err) {
+      setSavingPhase("error");
+      setSaveError(
+        err instanceof Error
+          ? err.message
+          : "Failed to save or analyze meeting.",
+      );
+    }
+  };
+
   const handleToggleRecording = async () => {
-    if (isActive) {
-      await stop();
+    if (isRecordingActive) {
+      const result = await stop();
+      if (result.segments.length === 0) {
+        setSavingPhase("error");
+        setPendingSave(null);
+        setSaveError(
+          "No speech was captured before stopping, so no meeting was saved.",
+        );
+        return;
+      }
+      const nextPending: PendingSave = {
+        meetingId: null,
+        segments: result.segments,
+        durationS: result.durationS,
+        title: meetingTitle,
+      };
+      setPendingSave(nextPending);
+      await persistAndAnalyze(nextPending);
     } else {
+      setSavingPhase("idle");
+      setSaveError(null);
+      setPendingSave(null);
       await start(sourceMode);
     }
+  };
+
+  const handleRetrySaveOrAnalyze = async () => {
+    if (!pendingSave) return;
+    await persistAndAnalyze(pendingSave);
   };
 
   return (
@@ -135,7 +236,7 @@ export function MeetingRecorder() {
                   type="text"
                   value={meetingTitle}
                   onChange={(e) => setMeetingTitle(e.target.value)}
-                  disabled={isActive}
+                  disabled={isBusy}
                   placeholder="e.g. Sprint 14 Planning"
                   className="h-10 rounded-xl border border-border bg-background px-3.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none disabled:opacity-60"
                 />
@@ -146,7 +247,7 @@ export function MeetingRecorder() {
                   type="button"
                   variant={sourceMode === "mic" ? "default" : "secondary"}
                   size="sm"
-                  disabled={isActive}
+                  disabled={isBusy}
                   onClick={() => setSourceMode("mic")}
                   className="gap-2 rounded-xl"
                 >
@@ -157,7 +258,7 @@ export function MeetingRecorder() {
                   type="button"
                   variant={sourceMode === "mic_and_tab" ? "default" : "secondary"}
                   size="sm"
-                  disabled={isActive}
+                  disabled={isBusy}
                   onClick={() => setSourceMode("mic_and_tab")}
                   className="gap-2 rounded-xl"
                 >
@@ -177,11 +278,16 @@ export function MeetingRecorder() {
               <Button
                 type="button"
                 onClick={handleToggleRecording}
-                disabled={status === "connecting" || status === "stopping"}
+                disabled={
+                  status === "connecting" ||
+                  status === "stopping" ||
+                  savingPhase === "saving" ||
+                  savingPhase === "analyzing"
+                }
                 className={
-                  isActive
-                    ? "min-w-36 gap-2 rounded-xl bg-recording text-white hover:bg-recording/90"
-                    : "min-w-36 gap-2 rounded-xl"
+                  isRecordingActive
+                    ? "min-w-40 gap-2 rounded-xl bg-recording text-white hover:bg-recording/90"
+                    : "min-w-40 gap-2 rounded-xl"
                 }
               >
                 {status === "connecting" ? (
@@ -192,9 +298,19 @@ export function MeetingRecorder() {
                 ) : status === "stopping" ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Finishing...
+                    Flushing audio...
                   </>
-                ) : isActive ? (
+                ) : savingPhase === "saving" ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Saving segments...
+                  </>
+                ) : savingPhase === "analyzing" ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Generating notes...
+                  </>
+                ) : isRecordingActive ? (
                   <>
                     <Square className="h-4 w-4 fill-current" />
                     Stop
@@ -211,10 +327,53 @@ export function MeetingRecorder() {
         </Card>
 
         {error ? (
-          <Alert variant="destructive" className="rounded-xl border-recording/40 bg-recording/10">
+          <Alert
+            variant="destructive"
+            className="rounded-xl border-recording/40 bg-recording/10"
+          >
             <AlertCircle className="h-4 w-4" />
             <AlertTitle>Audio or connection error</AlertTitle>
             <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        ) : null}
+
+        {saveError ? (
+          <Alert
+            variant="destructive"
+            className="rounded-xl border-recording/40 bg-recording/10"
+          >
+            <AlertCircle className="h-4 w-4" />
+            <AlertTitle>Processing error</AlertTitle>
+            <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
+              <span>{saveError}</span>
+              <div className="flex items-center gap-2">
+                {pendingSave ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={handleRetrySaveOrAnalyze}
+                    className="gap-1.5 rounded-xl"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Retry
+                  </Button>
+                ) : null}
+                {pendingSave?.meetingId ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      router.push(`/meetings/${pendingSave.meetingId}`)
+                    }
+                    className="rounded-xl"
+                  >
+                    Open meeting
+                  </Button>
+                ) : null}
+              </div>
+            </AlertDescription>
           </Alert>
         ) : null}
 
@@ -241,7 +400,7 @@ export function MeetingRecorder() {
               <div className="flex flex-col items-center justify-center gap-2 py-16 text-center text-muted-foreground">
                 <Mic className="h-8 w-8 opacity-40" />
                 <p className="text-sm">
-                  {isActive
+                  {isRecordingActive
                     ? "Listening... start speaking to see live transcript."
                     : "Press Start recording to begin transcribing."}
                 </p>
