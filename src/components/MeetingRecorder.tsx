@@ -43,6 +43,7 @@ export function MeetingRecorder() {
   const {
     status,
     isLive,
+    tabAudioActive,
     error,
     warning,
     elapsedS,
@@ -92,6 +93,14 @@ export function MeetingRecorder() {
                 className="font-mono text-xs text-muted-foreground"
               >
                 Lag: {latencyMs} ms
+              </Badge>
+            ) : null}
+            {tabAudioActive ? (
+              <Badge
+                variant="secondary"
+                className="border border-primary/30 bg-primary/15 text-indigo-200"
+              >
+                Mic + Tab mixed
               </Badge>
             ) : null}
             {isLive ? (
@@ -160,8 +169,9 @@ export function MeetingRecorder() {
 
             <div className="flex flex-wrap items-center justify-between gap-4 border-t border-border pt-4">
               <p className="text-xs text-muted-foreground">
-                Please inform participants that this meeting is being
-                transcribed. Audio is streamed live and never stored.
+                {sourceMode === "mic_and_tab"
+                  ? "Select a Chrome/Edge tab in the picker and ensure 'Share tab audio' is checked. Tell participants they are being recorded."
+                  : "Tell participants they are being recorded. Audio is streamed live and never stored."}
               </p>
 
               <Button

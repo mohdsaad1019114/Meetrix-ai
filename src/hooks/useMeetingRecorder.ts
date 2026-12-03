@@ -33,16 +33,27 @@ function getSupportedAudioMimeType(): string | undefined {
   return candidates.find((type) => MediaRecorder.isTypeSupported(type));
 }
 
-function mapMediaError(err: unknown): string {
+function mapMediaError(err: unknown, context: "mic" | "tab"): string {
   if (err instanceof DOMException) {
     if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
-      return "Microphone permission was denied. Allow microphone access in your browser settings and try again.";
+      return context === "tab"
+        ? "Screen/tab sharing was cancelled or denied. Choose a tab with 'Share tab audio' checked, or switch to Mic only."
+        : "Microphone permission was denied. Allow microphone access in your browser settings and try again.";
+    }
+    if (err.name === "AbortError") {
+      return context === "tab"
+        ? "Tab sharing was cancelled before starting."
+        : "Microphone capture was aborted.";
     }
     if (err.name === "NotFoundError" || err.name === "DevicesNotFoundError") {
-      return "No microphone was found on this device.";
+      return context === "tab"
+        ? "No shareable tab or screen source was found."
+        : "No microphone was found on this device.";
     }
     if (err.name === "NotReadableError") {
-      return "Your microphone is currently in use by another application.";
+      return context === "tab"
+        ? "Unable to capture audio from the selected tab."
+        : "Your microphone is currently in use by another application.";
     }
   }
   if (err instanceof Error) return err.message;
@@ -52,6 +63,7 @@ function mapMediaError(err: unknown): string {
 export function useMeetingRecorder() {
   const [status, setStatus] = useState<RecorderStatus>("idle");
   const [isLive, setIsLive] = useState(false);
+  const [tabAudioActive, setTabAudioActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
   const [elapsedS, setElapsedS] = useState(0);
@@ -66,6 +78,10 @@ export function useMeetingRecorder() {
   const recorderRef = useRef<MediaRecorder | null>(null);
   const activeStreamRef = useRef<MediaStream | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
+  const tabStreamRef = useRef<MediaStream | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const tabSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
 
   const sessionStartPerfRef = useRef<number>(0);
   const socketAudioStartPerfRef = useRef<number>(0);
@@ -101,11 +117,37 @@ export function useMeetingRecorder() {
   }, []);
 
   const releaseStreams = useCallback(() => {
+    try {
+      micSourceRef.current?.disconnect();
+    } catch {
+      // ignore
+    }
+    micSourceRef.current = null;
+
+    try {
+      tabSourceRef.current?.disconnect();
+    } catch {
+      // ignore
+    }
+    tabSourceRef.current = null;
+
+    if (audioContextRef.current) {
+      void audioContextRef.current.close().catch(() => {});
+      audioContextRef.current = null;
+    }
+
     if (micStreamRef.current) {
       micStreamRef.current.getTracks().forEach((t) => t.stop());
       micStreamRef.current = null;
     }
+
+    if (tabStreamRef.current) {
+      tabStreamRef.current.getTracks().forEach((t) => t.stop());
+      tabStreamRef.current = null;
+    }
+
     activeStreamRef.current = null;
+    setTabAudioActive(false);
   }, []);
 
   const stopRecorderInstance = useCallback(async () => {
@@ -370,7 +412,6 @@ export function useMeetingRecorder() {
 
   const start = useCallback(
     async (mode: AudioSourceMode = "mic") => {
-      void mode;
       if (statusRef.current !== "idle" && statusRef.current !== "error") {
         return;
       }
@@ -378,6 +419,7 @@ export function useMeetingRecorder() {
       isStoppingRef.current = false;
       setError(null);
       setWarning(null);
+      setTabAudioActive(false);
       setFinalSegments([]);
       finalSegmentsRef.current = [];
       setInterimSegments([]);
@@ -385,6 +427,8 @@ export function useMeetingRecorder() {
       setLatencyMs(null);
       reconnectAttemptRef.current = 0;
       updateStatus("connecting");
+
+      let currentContext: "mic" | "tab" = "mic";
 
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
@@ -401,25 +445,104 @@ export function useMeetingRecorder() {
           },
         });
         micStreamRef.current = micStream;
-        activeStreamRef.current = micStream;
 
+        let streamToRecord: MediaStream = micStream;
+
+        if (mode === "mic_and_tab") {
+          currentContext = "tab";
+          if (!navigator.mediaDevices?.getDisplayMedia) {
+            throw new Error(
+              "Tab audio sharing is not supported in this browser. Use desktop Chrome or Edge.",
+            );
+          }
+
+          const tabStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: true,
+          });
+          tabStreamRef.current = tabStream;
+
+          const tabAudioTracks = tabStream.getAudioTracks();
+          const tabVideoTracks = tabStream.getVideoTracks();
+
+          if (tabAudioTracks.length === 0) {
+            tabStream.getTracks().forEach((t) => t.stop());
+            tabStreamRef.current = null;
+            setWarning(
+              "Tab audio was not shared ('Share tab audio' was left unchecked). Recording microphone only.",
+            );
+          } else {
+            const audioCtx = new AudioContext();
+            if (audioCtx.state === "suspended") {
+              await audioCtx.resume();
+            }
+            audioContextRef.current = audioCtx;
+
+            const destination = audioCtx.createMediaStreamDestination();
+            const micSource = audioCtx.createMediaStreamSource(micStream);
+            micSource.connect(destination);
+            micSourceRef.current = micSource;
+
+            const tabAudioOnlyStream = new MediaStream(tabAudioTracks);
+            const tabSource =
+              audioCtx.createMediaStreamSource(tabAudioOnlyStream);
+            tabSource.connect(destination);
+            tabSourceRef.current = tabSource;
+
+            streamToRecord = destination.stream;
+            setTabAudioActive(true);
+
+            const handleTabShareEnded = () => {
+              if (isStoppingRef.current) return;
+              try {
+                tabSourceRef.current?.disconnect();
+              } catch {
+                // ignore
+              }
+              tabSourceRef.current = null;
+              if (tabStreamRef.current) {
+                tabStreamRef.current.getTracks().forEach((t) => t.stop());
+                tabStreamRef.current = null;
+              }
+              setTabAudioActive(false);
+              setWarning(
+                "Tab sharing ended. Continuing recording with microphone audio only.",
+              );
+            };
+
+            tabAudioTracks.forEach((track) => {
+              track.addEventListener("ended", handleTabShareEnded, {
+                once: true,
+              });
+            });
+            tabVideoTracks.forEach((track) => {
+              track.addEventListener("ended", handleTabShareEnded, {
+                once: true,
+              });
+            });
+          }
+        }
+
+        activeStreamRef.current = streamToRecord;
         sessionStartPerfRef.current = performance.now();
         elapsedTimerRef.current = window.setInterval(() => {
           setElapsedS(
             Math.max(
               0,
-              Math.floor((performance.now() - sessionStartPerfRef.current) / 1000),
+              Math.floor(
+                (performance.now() - sessionStartPerfRef.current) / 1000,
+              ),
             ),
           );
         }, 500);
 
-        await openSocketAndRecorder(micStream);
+        await openSocketAndRecorder(streamToRecord);
       } catch (err) {
         clearTimers();
         releaseStreams();
         setIsLive(false);
         updateStatus("error");
-        setError(mapMediaError(err));
+        setError(mapMediaError(err, currentContext));
       }
     },
     [clearTimers, openSocketAndRecorder, releaseStreams, updateStatus],
@@ -507,6 +630,7 @@ export function useMeetingRecorder() {
   return {
     status,
     isLive,
+    tabAudioActive,
     error,
     warning,
     elapsedS,
