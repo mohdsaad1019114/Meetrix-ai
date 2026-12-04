@@ -37,26 +37,27 @@ export async function POST(
   }
 
   const db = getDb();
-  const [meeting] = await db
-    .select()
-    .from(meetings)
-    .where(and(eq(meetings.id, id), eq(meetings.ownerId, ownerId)))
-    .limit(1);
+  const [[meeting], meetingSegments] = await Promise.all([
+    db
+      .select()
+      .from(meetings)
+      .where(and(eq(meetings.id, id), eq(meetings.ownerId, ownerId)))
+      .limit(1),
+    db
+      .select({
+        speaker: segments.speaker,
+        startMs: segments.startMs,
+        endMs: segments.endMs,
+        text: segments.text,
+      })
+      .from(segments)
+      .where(eq(segments.meetingId, id))
+      .orderBy(asc(segments.startMs)),
+  ]);
 
   if (!meeting) {
     return NextResponse.json({ error: "Meeting not found." }, { status: 404 });
   }
-
-  const meetingSegments = await db
-    .select({
-      speaker: segments.speaker,
-      startMs: segments.startMs,
-      endMs: segments.endMs,
-      text: segments.text,
-    })
-    .from(segments)
-    .where(eq(segments.meetingId, meeting.id))
-    .orderBy(asc(segments.startMs));
 
   if (meetingSegments.length === 0) {
     await db
@@ -70,10 +71,12 @@ export async function POST(
   }
 
   try {
-    await db
-      .update(meetings)
-      .set({ status: "processing" })
-      .where(eq(meetings.id, meeting.id));
+    if (meeting.status !== "processing") {
+      await db
+        .update(meetings)
+        .set({ status: "processing" })
+        .where(eq(meetings.id, meeting.id));
+    }
 
     const analysis = await analyzeMeetingTranscript(meetingSegments);
     const resolvedTitle =

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -58,6 +58,37 @@ interface MeetingDetailViewProps {
   readOnly?: boolean;
 }
 
+async function copyToClipboard(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      const copied = await Promise.race([
+        navigator.clipboard.writeText(text).then(() => true),
+        new Promise<boolean>((resolve) =>
+          window.setTimeout(() => resolve(false), 1500),
+        ),
+      ]);
+      if (copied) return true;
+    } catch {
+      // Fall back to execCommand below
+    }
+  }
+
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function MeetingDetailView({
   initialMeeting,
   segments,
@@ -69,6 +100,14 @@ export function MeetingDetailView({
   const [isSharing, setIsSharing] = useState(false);
   const [shareError, setShareError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      setIsSharing(false);
+      setIsAnalyzing(false);
+      setCopied(false);
+    };
+  }, []);
 
   const uniqueSpeakers = new Set(segments.map((s) => s.speaker)).size;
 
@@ -124,6 +163,7 @@ export function MeetingDetailView({
       if (!token) {
         const res = await fetch(`/api/meetings/${meeting.id}/share`, {
           method: "POST",
+          signal: AbortSignal.timeout(15_000),
         });
         const data = (await res.json().catch(() => ({}))) as {
           shareToken?: string;
@@ -137,8 +177,8 @@ export function MeetingDetailView({
       }
 
       const fullUrl = `${window.location.origin}/share/${token}`;
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(fullUrl);
+      const didCopy = await copyToClipboard(fullUrl);
+      if (didCopy) {
         setCopied(true);
         window.setTimeout(() => setCopied(false), 2500);
       }

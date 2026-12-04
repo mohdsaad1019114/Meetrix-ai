@@ -15,6 +15,9 @@ interface DeepgramGrantResponse {
   message?: string;
 }
 
+const DIRECT_KEY_CACHE_MS = 5 * 60_000;
+let directKeyCache: { apiKey: string; expiresAt: number } | null = null;
+
 export async function POST(request: NextRequest) {
   const apiKey = process.env.DEEPGRAM_API_KEY;
   if (!apiKey) {
@@ -41,6 +44,22 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  if (
+    directKeyCache &&
+    directKeyCache.apiKey === apiKey &&
+    Date.now() < directKeyCache.expiresAt
+  ) {
+    const res = NextResponse.json({
+      access_token: apiKey,
+      expires_in: 3600,
+      auth_mode: "direct_key",
+    });
+    if (!hasValidOwner) {
+      attachOwnerCookie(res, ownerId);
+    }
+    return res;
+  }
+
   try {
     const dgRes = await fetch("https://api.deepgram.com/v1/auth/grant", {
       method: "POST",
@@ -50,21 +69,41 @@ export async function POST(request: NextRequest) {
       },
       body: JSON.stringify({ ttl_seconds: 60 }),
       cache: "no-store",
+      signal: AbortSignal.timeout(4000),
     });
 
     const data = (await dgRes.json().catch(() => ({}))) as DeepgramGrantResponse;
+
+    if (dgRes.status === 403) {
+      // Free-tier / default Deepgram keys with only `usage:write` scope cannot call
+      // /v1/auth/grant (which requires Member/Admin), so fall back to direct key auth.
+      directKeyCache = {
+        apiKey,
+        expiresAt: Date.now() + DIRECT_KEY_CACHE_MS,
+      };
+      const res = NextResponse.json({
+        access_token: apiKey,
+        expires_in: 3600,
+        auth_mode: "direct_key",
+      });
+
+      if (!hasValidOwner) {
+        attachOwnerCookie(res, ownerId);
+      }
+      return res;
+    }
 
     if (!dgRes.ok || !data.access_token) {
       const detail =
         data.err_msg ||
         data.message ||
         `Deepgram token grant failed (${dgRes.status})`;
-      const status = dgRes.status === 401 || dgRes.status === 403 ? 502 : 500;
+      const status = dgRes.status === 401 ? 502 : 500;
       return NextResponse.json(
         {
           error:
-            dgRes.status === 403
-              ? "Deepgram API key lacks Member/Admin permission required for temporary tokens."
+            dgRes.status === 401
+              ? "Deepgram API key is invalid or unauthorized."
               : detail,
         },
         { status },
@@ -74,6 +113,7 @@ export async function POST(request: NextRequest) {
     const res = NextResponse.json({
       access_token: data.access_token,
       expires_in: data.expires_in ?? 60,
+      auth_mode: "grant",
     });
 
     if (!hasValidOwner) {

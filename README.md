@@ -24,7 +24,7 @@ Meetrix AI captures live microphone and browser tab audio, streams it directly f
 
 - Node.js 20+
 - Desktop Chrome or Edge (for `getDisplayMedia` tab audio sharing)
-- A [Deepgram API key](https://console.deepgram.com/) with **Member** or **Administrator** role (required to mint temporary tokens via `/v1/auth/grant`)
+- A [Deepgram API key](https://console.deepgram.com/) (keys with **Member** or **Administrator** role mint short-lived tokens via `/v1/auth/grant`; free-tier / `usage:write` keys automatically fall back to direct streaming auth)
 - A [Google Gemini API key](https://aistudio.google.com/apikey)
 - A [Neon Postgres](https://neon.tech/) database URL
 
@@ -47,7 +47,7 @@ Meetrix AI captures live microphone and browser tab audio, streams it directly f
    ```env
    DEEPGRAM_API_KEY=your_deepgram_member_or_admin_key
    GEMINI_API_KEY=your_gemini_api_key
-   GEMINI_MODEL=gemini-3.8-flash
+   GEMINI_MODEL=gemini-3.5-flash-lite
    DATABASE_URL=postgresql://user:password@ep-example.us-east-2.aws.neon.tech/neondb?sslmode=require
    ```
 

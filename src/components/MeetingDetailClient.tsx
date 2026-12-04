@@ -146,5 +146,5 @@ export function MeetingDetailClient() {
     );
   }
 
-  return <MeetingDetailView initialMeeting={meeting} segments={segments} />;
+  return <MeetingDetailView key={meeting.id} initialMeeting={meeting} segments={segments} />;
 }

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { getDb } from "@/db";
@@ -24,35 +24,17 @@ export async function POST(
 
   try {
     const db = getDb();
-    const [meeting] = await db
-      .select({
-        id: meetings.id,
-        shareToken: meetings.shareToken,
-      })
-      .from(meetings)
-      .where(and(eq(meetings.id, id), eq(meetings.ownerId, ownerId)))
-      .limit(1);
-
-    if (!meeting) {
-      return NextResponse.json({ error: "Meeting not found." }, { status: 404 });
-    }
-
-    if (meeting.shareToken) {
-      return NextResponse.json({ shareToken: meeting.shareToken });
-    }
-
-    const token = randomBytes(32).toString("hex");
+    const candidateToken = randomBytes(32).toString("hex");
     const [updated] = await db
       .update(meetings)
-      .set({ shareToken: token })
+      .set({
+        shareToken: sql`COALESCE(${meetings.shareToken}, ${candidateToken})`,
+      })
       .where(and(eq(meetings.id, id), eq(meetings.ownerId, ownerId)))
       .returning({ shareToken: meetings.shareToken });
 
     if (!updated?.shareToken) {
-      return NextResponse.json(
-        { error: "Failed to generate share token." },
-        { status: 500 },
-      );
+      return NextResponse.json({ error: "Meeting not found." }, { status: 404 });
     }
 
     return NextResponse.json({ shareToken: updated.shareToken });

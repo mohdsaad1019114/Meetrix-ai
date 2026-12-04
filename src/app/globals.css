@@ -69,3 +69,12 @@
     @apply font-sans;
   }
 }
+
+.dashboard-cosmic-bg {
+  background-color: #07080f;
+  background-image:
+    radial-gradient(60% 45% at 50% 0%, rgba(124, 58, 237, 0.14) 0%, rgba(124, 58, 237, 0) 70%),
+    radial-gradient(40% 35% at 85% 20%, rgba(99, 102, 241, 0.08) 0%, rgba(99, 102, 241, 0) 70%),
+    radial-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 28px 28px;
+}

@@ -58,6 +58,7 @@ export function MeetingRecorder() {
     latencyMs,
     start,
     stop,
+    reset,
   } = useMeetingRecorder();
 
   const isRecordingActive =
@@ -73,6 +74,16 @@ export function MeetingRecorder() {
   useEffect(() => {
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [finalSegments.length, interimSegments.length]);
+
+  useEffect(() => {
+    return () => {
+      setSavingPhase("idle");
+      setSaveError(null);
+      setPendingSave(null);
+      setMeetingTitle("");
+      reset();
+    };
+  }, [reset]);
 
   const persistAndAnalyze = async (payload: PendingSave) => {
     setSaveError(null);
@@ -120,6 +131,11 @@ export function MeetingRecorder() {
         );
       }
 
+      setSavingPhase("idle");
+      setPendingSave(null);
+      setSaveError(null);
+      setMeetingTitle("");
+      reset();
       router.push(`/meetings/${meetingId}`);
     } catch (err) {
       setSavingPhase("error");

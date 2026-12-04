@@ -23,14 +23,55 @@ export interface StopRecordingResult {
   durationS: number;
 }
 
-function getSupportedAudioMimeType(): string | undefined {
-  if (typeof MediaRecorder === "undefined") return undefined;
-  const candidates = [
-    "audio/webm;codecs=opus",
-    "audio/webm",
-    "audio/ogg;codecs=opus",
-  ];
-  return candidates.find((type) => MediaRecorder.isTypeSupported(type));
+const PCM_WORKLET_NAME = "meetrix-pcm-processor";
+
+const PCM_WORKLET_SOURCE = `
+class MeetrixPcmProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const targetChunkMs = options?.processorOptions?.chunkMs ?? 100;
+    this.chunkSamples = Math.max(256, Math.round((sampleRate * targetChunkMs) / 1000));
+    this.buffer = new Int16Array(this.chunkSamples);
+    this.offset = 0;
+
+    this.port.onmessage = (event) => {
+      if (event.data === "flush" && this.offset > 0) {
+        const tail = this.buffer.slice(0, this.offset);
+        this.offset = 0;
+        this.port.postMessage(tail.buffer, [tail.buffer]);
+      }
+    };
+  }
+
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || input.length === 0) return true;
+    const channel = input[0];
+    if (!channel || channel.length === 0) return true;
+
+    for (let i = 0; i < channel.length; i++) {
+      const s = Math.max(-1, Math.min(1, channel[i]));
+      this.buffer[this.offset++] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      if (this.offset >= this.chunkSamples) {
+        const out = this.buffer;
+        this.buffer = new Int16Array(this.chunkSamples);
+        this.offset = 0;
+        this.port.postMessage(out.buffer, [out.buffer]);
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("${PCM_WORKLET_NAME}", MeetrixPcmProcessor);
+`;
+
+function floatToInt16Buffer(input: Float32Array): ArrayBuffer {
+  const pcm = new Int16Array(input.length);
+  for (let i = 0; i < input.length; i++) {
+    const s = Math.max(-1, Math.min(1, input[i]));
+    pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return pcm.buffer;
 }
 
 function mapMediaError(err: unknown, context: "mic" | "tab"): string {
@@ -73,15 +114,19 @@ export function useMeetingRecorder() {
 
   const statusRef = useRef<RecorderStatus>("idle");
   const isStoppingRef = useRef(false);
+  const hasActiveAudioRef = useRef(false);
+  const sampleRateRef = useRef<number>(16000);
   const finalSegmentsRef = useRef<TranscriptSegment[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const activeStreamRef = useRef<MediaStream | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const tabStreamRef = useRef<MediaStream | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const tabSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const mixerNodeRef = useRef<GainNode | null>(null);
+  const muteNodeRef = useRef<GainNode | null>(null);
+  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
+  const scriptNodeRef = useRef<ScriptProcessorNode | null>(null);
 
   const sessionStartPerfRef = useRef<number>(0);
   const socketAudioStartPerfRef = useRef<number>(0);
@@ -92,9 +137,8 @@ export function useMeetingRecorder() {
   const keepAliveTimerRef = useRef<number | null>(null);
   const elapsedTimerRef = useRef<number | null>(null);
   const finalizeResolverRef = useRef<(() => void) | null>(null);
-  const openSocketRef = useRef<((stream: MediaStream) => Promise<void>) | null>(
-    null,
-  );
+  const openSocketRef = useRef<(() => Promise<void>) | null>(null);
+  const scheduleReconnectRef = useRef<(() => void) | null>(null);
 
   const updateStatus = useCallback((next: RecorderStatus) => {
     statusRef.current = next;
@@ -117,6 +161,28 @@ export function useMeetingRecorder() {
   }, []);
 
   const releaseStreams = useCallback(() => {
+    hasActiveAudioRef.current = false;
+
+    if (workletNodeRef.current) {
+      try {
+        workletNodeRef.current.port.onmessage = null;
+        workletNodeRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      workletNodeRef.current = null;
+    }
+
+    if (scriptNodeRef.current) {
+      try {
+        scriptNodeRef.current.onaudioprocess = null;
+        scriptNodeRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      scriptNodeRef.current = null;
+    }
+
     try {
       micSourceRef.current?.disconnect();
     } catch {
@@ -130,6 +196,20 @@ export function useMeetingRecorder() {
       // ignore
     }
     tabSourceRef.current = null;
+
+    try {
+      mixerNodeRef.current?.disconnect();
+    } catch {
+      // ignore
+    }
+    mixerNodeRef.current = null;
+
+    try {
+      muteNodeRef.current?.disconnect();
+    } catch {
+      // ignore
+    }
+    muteNodeRef.current = null;
 
     if (audioContextRef.current) {
       void audioContextRef.current.close().catch(() => {});
@@ -146,36 +226,24 @@ export function useMeetingRecorder() {
       tabStreamRef.current = null;
     }
 
-    activeStreamRef.current = null;
     setTabAudioActive(false);
   }, []);
 
-  const stopRecorderInstance = useCallback(async () => {
-    const rec = recorderRef.current;
-    recorderRef.current = null;
-    if (!rec || rec.state === "inactive") return;
-
-    await new Promise<void>((resolve) => {
-      const timeout = window.setTimeout(resolve, 600);
-      rec.addEventListener(
-        "stop",
-        () => {
-          window.clearTimeout(timeout);
-          resolve();
-        },
-        { once: true },
-      );
-      try {
-        rec.stop();
-      } catch {
-        window.clearTimeout(timeout);
-        resolve();
-      }
-    });
+  const sendPcmChunk = useCallback((buffer: ArrayBuffer) => {
+    if (buffer.byteLength === 0 || isStoppingRef.current) return;
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(buffer);
+      lastAudioSentPerfRef.current = performance.now();
+      setIsLive(true);
+    }
   }, []);
 
   const fetchTempToken = useCallback(async (): Promise<string> => {
-    const res = await fetch("/api/stt-token", { method: "POST" });
+    const res = await fetch("/api/stt-token", {
+      method: "POST",
+      signal: AbortSignal.timeout(8000),
+    });
     const body = (await res.json().catch(() => ({}))) as {
       access_token?: string;
       error?: string;
@@ -186,229 +254,320 @@ export function useMeetingRecorder() {
     return body.access_token;
   }, []);
 
-  const openSocketAndRecorder = useCallback(
-    async (stream: MediaStream): Promise<void> => {
-      const token = await fetchTempToken();
+  const scheduleReconnect = useCallback(() => {
+    if (
+      isStoppingRef.current ||
+      !hasActiveAudioRef.current ||
+      statusRef.current === "idle" ||
+      statusRef.current === "error"
+    ) {
+      return;
+    }
 
-      const params = new URLSearchParams({
-        model: "nova-3",
-        diarize_model: "latest",
-        interim_results: "true",
-        punctuate: "true",
-        smart_format: "true",
-        language: "en",
+    const attempt = reconnectAttemptRef.current + 1;
+    if (attempt > 5) {
+      updateStatus("error");
+      setError(
+        "Transcription connection dropped and could not be restored. Your captured transcript is preserved.",
+      );
+      return;
+    }
+    reconnectAttemptRef.current = attempt;
+    updateStatus("reconnecting");
+    const delayMs = Math.min(4000, 500 * 2 ** (attempt - 1));
+    reconnectTimerRef.current = window.setTimeout(() => {
+      if (isStoppingRef.current || !hasActiveAudioRef.current) return;
+      const opener = openSocketRef.current;
+      if (!opener) return;
+      void opener().catch(() => {
+        scheduleReconnectRef.current?.();
       });
-      const wsUrl = `wss://api.deepgram.com/v1/listen?${params.toString()}`;
+    }, delayMs);
+  }, [updateStatus]);
 
-      await new Promise<void>((resolve, reject) => {
-        const ws = new WebSocket(wsUrl, ["token", token]);
-        wsRef.current = ws;
-        let settled = false;
+  useEffect(() => {
+    scheduleReconnectRef.current = scheduleReconnect;
+  }, [scheduleReconnect]);
 
-        const connectTimeout = window.setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            try {
-              ws.close();
-            } catch {
-              // ignore
-            }
-            reject(new Error("Timed out connecting to Deepgram."));
-          }
-        }, 10_000);
+  const openSocket = useCallback(
+    async (preFetchedToken?: string): Promise<void> => {
+      const token = preFetchedToken ?? (await fetchTempToken());
 
-        ws.onopen = () => {
-          window.clearTimeout(connectTimeout);
-          if (isStoppingRef.current) {
+    const params = new URLSearchParams({
+      model: "nova-3",
+      diarize_model: "latest",
+      encoding: "linear16",
+      sample_rate: String(sampleRateRef.current),
+      channels: "1",
+      interim_results: "true",
+      punctuate: "true",
+      smart_format: "true",
+      endpointing: "300",
+      utterance_end_ms: "1000",
+      language: "en",
+    });
+    const wsUrl = `wss://api.deepgram.com/v1/listen?${params.toString()}`;
+
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(wsUrl, ["token", token]);
+      wsRef.current = ws;
+      let settled = false;
+      let didOpen = false;
+
+      const connectTimeout = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
             ws.close();
-            if (!settled) {
-              settled = true;
-              resolve();
-            }
-            return;
+          } catch {
+            // ignore
           }
+          reject(new Error("Timed out connecting to Deepgram."));
+        }
+      }, 10_000);
 
-          reconnectAttemptRef.current = 0;
-
-          const mimeType = getSupportedAudioMimeType();
-          const recorder = mimeType
-            ? new MediaRecorder(stream, { mimeType })
-            : new MediaRecorder(stream);
-          recorderRef.current = recorder;
-
-          const nowPerf = performance.now();
-          socketOffsetMsRef.current = Math.max(
-            0,
-            Math.round(nowPerf - sessionStartPerfRef.current),
-          );
-          socketAudioStartPerfRef.current = nowPerf;
-          lastAudioSentPerfRef.current = nowPerf;
-
-          recorder.ondataavailable = (event) => {
-            if (event.data.size > 0 && ws.readyState === WebSocket.OPEN) {
-              ws.send(event.data);
-              lastAudioSentPerfRef.current = performance.now();
-              if (!isStoppingRef.current) {
-                setIsLive(true);
-              }
-            }
-          };
-
-          recorder.onerror = () => {
-            setIsLive(false);
-          };
-
-          recorder.start(250);
-          updateStatus("recording");
-          setError(null);
-
-          if (keepAliveTimerRef.current !== null) {
-            window.clearInterval(keepAliveTimerRef.current);
-          }
-          keepAliveTimerRef.current = window.setInterval(() => {
-            if (
-              ws.readyState === WebSocket.OPEN &&
-              performance.now() - lastAudioSentPerfRef.current > 4000
-            ) {
-              ws.send(JSON.stringify({ type: "KeepAlive" }));
-            }
-          }, 3000);
-
+      ws.onopen = () => {
+        window.clearTimeout(connectTimeout);
+        didOpen = true;
+        if (isStoppingRef.current) {
+          ws.close();
           if (!settled) {
             settled = true;
             resolve();
           }
-        };
+          return;
+        }
 
-        ws.onmessage = (event) => {
-          if (typeof event.data !== "string") return;
-          let msg:
-            | DeepgramResultsMessage
-            | { type?: string; description?: string };
-          try {
-            msg = JSON.parse(event.data) as DeepgramResultsMessage;
-          } catch {
-            return;
+        reconnectAttemptRef.current = 0;
+
+        const nowPerf = performance.now();
+        socketOffsetMsRef.current = Math.max(
+          0,
+          Math.round(nowPerf - sessionStartPerfRef.current),
+        );
+        socketAudioStartPerfRef.current = nowPerf;
+        lastAudioSentPerfRef.current = nowPerf;
+
+        updateStatus("recording");
+        setIsLive(true);
+        setError(null);
+
+        if (keepAliveTimerRef.current !== null) {
+          window.clearInterval(keepAliveTimerRef.current);
+        }
+        keepAliveTimerRef.current = window.setInterval(() => {
+          if (
+            ws.readyState === WebSocket.OPEN &&
+            performance.now() - lastAudioSentPerfRef.current > 4000
+          ) {
+            ws.send(JSON.stringify({ type: "KeepAlive" }));
           }
+        }, 3000);
 
-          if (msg.type === "Error") {
-            const errMsg = msg as { description?: string };
-            setWarning(
-              errMsg.description || "Deepgram reported a stream warning.",
-            );
-            return;
-          }
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
 
-          if (msg.type !== "Results") return;
-          const results = msg as DeepgramResultsMessage;
-          const alt = results.channel?.alternatives?.[0];
-          if (!alt) return;
+      ws.onmessage = (event) => {
+        if (typeof event.data !== "string") return;
+        let msg:
+          | DeepgramResultsMessage
+          | { type?: string; description?: string };
+        try {
+          msg = JSON.parse(event.data) as DeepgramResultsMessage;
+        } catch {
+          return;
+        }
 
-          const words = alt.words ?? [];
-          const transcript = alt.transcript ?? "";
-
-          if (words.length > 0 || transcript.trim().length > 0) {
-            const lastWord = words[words.length - 1];
-            const audioEndSec = lastWord
-              ? lastWord.end
-              : (results.start ?? 0) + (results.duration ?? 0);
-            const elapsedSocketMs =
-              performance.now() - socketAudioStartPerfRef.current;
-            const measuredLag = Math.max(
-              0,
-              Math.round(elapsedSocketMs - audioEndSec * 1000),
-            );
-            setLatencyMs(measuredLag);
-          }
-
-          const grouped = groupWordsIntoSegments(
-            words,
-            socketOffsetMsRef.current,
-            transcript,
-            results.start ?? 0,
-            results.duration ?? 0,
+        if (msg.type === "Error") {
+          const errMsg = msg as { description?: string };
+          setWarning(
+            errMsg.description || "Deepgram reported a stream warning.",
           );
+          return;
+        }
 
-          if (results.is_final || results.from_finalize) {
-            if (grouped.length > 0) {
-              const merged = appendFinalSegments(
-                finalSegmentsRef.current,
-                grouped,
-              );
-              finalSegmentsRef.current = merged;
-              setFinalSegments(merged);
-            }
-            setInterimSegments([]);
-            if (results.from_finalize && finalizeResolverRef.current) {
-              finalizeResolverRef.current();
-              finalizeResolverRef.current = null;
-            }
-          } else {
-            setInterimSegments(grouped);
+        if (msg.type !== "Results") return;
+        const results = msg as DeepgramResultsMessage;
+        const alt = results.channel?.alternatives?.[0];
+        if (!alt) return;
+
+        const words = alt.words ?? [];
+        const transcript = alt.transcript ?? "";
+
+        if (words.length > 0 || transcript.trim().length > 0) {
+          const lastWord = words[words.length - 1];
+          const audioEndSec = lastWord
+            ? lastWord.end
+            : (results.start ?? 0) + (results.duration ?? 0);
+          const elapsedSocketMs =
+            performance.now() - socketAudioStartPerfRef.current;
+          const measuredLag = Math.max(
+            0,
+            Math.round(elapsedSocketMs - audioEndSec * 1000),
+          );
+          setLatencyMs(measuredLag);
+        }
+
+        const grouped = groupWordsIntoSegments(
+          words,
+          socketOffsetMsRef.current,
+          transcript,
+          results.start ?? 0,
+          results.duration ?? 0,
+        );
+
+        if (results.is_final || results.from_finalize) {
+          if (grouped.length > 0) {
+            const merged = appendFinalSegments(
+              finalSegmentsRef.current,
+              grouped,
+            );
+            finalSegmentsRef.current = merged;
+            setFinalSegments(merged);
           }
-        };
-
-        ws.onerror = () => {
-          if (!settled) {
-            window.clearTimeout(connectTimeout);
-            settled = true;
-            reject(new Error("Deepgram WebSocket connection error."));
-          }
-        };
-
-        ws.onclose = () => {
-          window.clearTimeout(connectTimeout);
-          setIsLive(false);
-          if (keepAliveTimerRef.current !== null) {
-            window.clearInterval(keepAliveTimerRef.current);
-            keepAliveTimerRef.current = null;
-          }
-
-          if (finalizeResolverRef.current) {
+          setInterimSegments([]);
+          if (results.from_finalize && finalizeResolverRef.current) {
             finalizeResolverRef.current();
             finalizeResolverRef.current = null;
           }
+        } else if (grouped.length > 0) {
+          setInterimSegments(grouped);
+        }
+      };
 
-          if (
-            isStoppingRef.current ||
-            !activeStreamRef.current ||
-            statusRef.current === "idle" ||
-            statusRef.current === "error"
-          ) {
-            return;
-          }
+      ws.onerror = () => {
+        if (!settled) {
+          window.clearTimeout(connectTimeout);
+          settled = true;
+          reject(new Error("Deepgram WebSocket connection error."));
+        }
+      };
 
-          void (async () => {
-            await stopRecorderInstance();
-            const attempt = reconnectAttemptRef.current + 1;
-            if (attempt > 5) {
-              updateStatus("error");
-              setError(
-                "Transcription connection dropped and could not be restored. Your captured transcript is preserved.",
-              );
-              return;
-            }
-            reconnectAttemptRef.current = attempt;
-            updateStatus("reconnecting");
-            const delayMs = Math.min(4000, 500 * 2 ** (attempt - 1));
-            reconnectTimerRef.current = window.setTimeout(() => {
-              if (isStoppingRef.current || !activeStreamRef.current) return;
-              const opener = openSocketRef.current;
-              if (!opener) return;
-              void opener(activeStreamRef.current).catch(() => {
-                // onclose/onerror will handle retry or terminal error
-              });
-            }, delayMs);
-          })();
-        };
-      });
-    },
-    [fetchTempToken, stopRecorderInstance, updateStatus],
-  );
+      ws.onclose = () => {
+        window.clearTimeout(connectTimeout);
+        setIsLive(false);
+        if (keepAliveTimerRef.current !== null) {
+          window.clearInterval(keepAliveTimerRef.current);
+          keepAliveTimerRef.current = null;
+        }
+
+        if (finalizeResolverRef.current) {
+          finalizeResolverRef.current();
+          finalizeResolverRef.current = null;
+        }
+
+        if (!settled) {
+          settled = true;
+          reject(new Error("Deepgram WebSocket closed before opening."));
+          return;
+        }
+
+        if (didOpen) {
+          scheduleReconnect();
+        }
+      };
+    });
+  }, [fetchTempToken, scheduleReconnect, updateStatus]);
 
   useEffect(() => {
-    openSocketRef.current = openSocketAndRecorder;
-  }, [openSocketAndRecorder]);
+    openSocketRef.current = () => openSocket();
+  }, [openSocket]);
+
+  const setupAudioPipeline = useCallback(
+    async (micStream: MediaStream, tabStream: MediaStream | null) => {
+      let audioCtx: AudioContext;
+      try {
+        audioCtx = new AudioContext({ sampleRate: 16000 });
+      } catch {
+        audioCtx = new AudioContext();
+      }
+      if (audioCtx.state === "suspended") {
+        await Promise.race([
+          audioCtx.resume(),
+          new Promise<void>((r) => window.setTimeout(r, 2000)),
+        ]);
+      }
+      audioContextRef.current = audioCtx;
+      sampleRateRef.current = audioCtx.sampleRate;
+
+      const mixer = audioCtx.createGain();
+      mixer.gain.value = 1;
+      mixerNodeRef.current = mixer;
+
+      const mute = audioCtx.createGain();
+      mute.gain.value = 0;
+      mute.connect(audioCtx.destination);
+      muteNodeRef.current = mute;
+
+      const micSource = audioCtx.createMediaStreamSource(micStream);
+      micSource.connect(mixer);
+      micSourceRef.current = micSource;
+
+      if (tabStream) {
+        const tabAudioTracks = tabStream.getAudioTracks();
+        if (tabAudioTracks.length > 0) {
+          const tabAudioOnlyStream = new MediaStream(tabAudioTracks);
+          const tabSource =
+            audioCtx.createMediaStreamSource(tabAudioOnlyStream);
+          tabSource.connect(mixer);
+          tabSourceRef.current = tabSource;
+          setTabAudioActive(true);
+        }
+      }
+
+      if (audioCtx.audioWorklet) {
+        const workletUrl = URL.createObjectURL(
+          new Blob([PCM_WORKLET_SOURCE], { type: "application/javascript" }),
+        );
+        try {
+          await Promise.race([
+            audioCtx.audioWorklet.addModule(workletUrl),
+            new Promise<never>((_, reject) =>
+              window.setTimeout(
+                () => reject(new Error("AudioWorklet load timeout")),
+                3000,
+              ),
+            ),
+          ]);
+          const workletNode = new AudioWorkletNode(audioCtx, PCM_WORKLET_NAME, {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            channelCount: 1,
+            channelCountMode: "explicit",
+            processorOptions: { chunkMs: 100 },
+          });
+          workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
+            if (event.data instanceof ArrayBuffer) {
+              sendPcmChunk(event.data);
+            }
+          };
+          mixer.connect(workletNode);
+          workletNode.connect(mute);
+          workletNodeRef.current = workletNode;
+          hasActiveAudioRef.current = true;
+          return;
+        } catch {
+          // Fall back to ScriptProcessorNode below if worklet setup fails
+        } finally {
+          URL.revokeObjectURL(workletUrl);
+        }
+      }
+
+      const scriptNode = audioCtx.createScriptProcessor(2048, 1, 1);
+      scriptNode.onaudioprocess = (event) => {
+        const input = event.inputBuffer.getChannelData(0);
+        sendPcmChunk(floatToInt16Buffer(input));
+      };
+      mixer.connect(scriptNode);
+      scriptNode.connect(mute);
+      scriptNodeRef.current = scriptNode;
+      hasActiveAudioRef.current = true;
+    },
+    [sendPcmChunk],
+  );
 
   const start = useCallback(
     async (mode: AudioSourceMode = "mic") => {
@@ -446,7 +605,7 @@ export function useMeetingRecorder() {
         });
         micStreamRef.current = micStream;
 
-        let streamToRecord: MediaStream = micStream;
+        let activeTabStream: MediaStream | null = null;
 
         if (mode === "mic_and_tab") {
           currentContext = "tab";
@@ -472,25 +631,7 @@ export function useMeetingRecorder() {
               "Tab audio was not shared ('Share tab audio' was left unchecked). Recording microphone only.",
             );
           } else {
-            const audioCtx = new AudioContext();
-            if (audioCtx.state === "suspended") {
-              await audioCtx.resume();
-            }
-            audioContextRef.current = audioCtx;
-
-            const destination = audioCtx.createMediaStreamDestination();
-            const micSource = audioCtx.createMediaStreamSource(micStream);
-            micSource.connect(destination);
-            micSourceRef.current = micSource;
-
-            const tabAudioOnlyStream = new MediaStream(tabAudioTracks);
-            const tabSource =
-              audioCtx.createMediaStreamSource(tabAudioOnlyStream);
-            tabSource.connect(destination);
-            tabSourceRef.current = tabSource;
-
-            streamToRecord = destination.stream;
-            setTabAudioActive(true);
+            activeTabStream = tabStream;
 
             const handleTabShareEnded = () => {
               if (isStoppingRef.current) return;
@@ -523,7 +664,11 @@ export function useMeetingRecorder() {
           }
         }
 
-        activeStreamRef.current = streamToRecord;
+        const [, token] = await Promise.all([
+          setupAudioPipeline(micStream, activeTabStream),
+          fetchTempToken(),
+        ]);
+
         sessionStartPerfRef.current = performance.now();
         elapsedTimerRef.current = window.setInterval(() => {
           setElapsedS(
@@ -536,7 +681,7 @@ export function useMeetingRecorder() {
           );
         }, 500);
 
-        await openSocketAndRecorder(streamToRecord);
+        await openSocket(token);
       } catch (err) {
         clearTimers();
         releaseStreams();
@@ -545,10 +690,26 @@ export function useMeetingRecorder() {
         setError(mapMediaError(err, currentContext));
       }
     },
-    [clearTimers, openSocketAndRecorder, releaseStreams, updateStatus],
+    [
+      clearTimers,
+      fetchTempToken,
+      openSocket,
+      releaseStreams,
+      setupAudioPipeline,
+      updateStatus,
+    ],
   );
 
   const stop = useCallback(async (): Promise<StopRecordingResult> => {
+    if (workletNodeRef.current) {
+      try {
+        workletNodeRef.current.port.postMessage("flush");
+      } catch {
+        // ignore
+      }
+      await new Promise((r) => window.setTimeout(r, 40));
+    }
+
     isStoppingRef.current = true;
     setIsLive(false);
     updateStatus("stopping");
@@ -557,8 +718,6 @@ export function useMeetingRecorder() {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
-
-    await stopRecorderInstance();
 
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -607,17 +766,33 @@ export function useMeetingRecorder() {
       segments: finalSegmentsRef.current,
       durationS,
     };
-  }, [clearTimers, elapsedS, releaseStreams, stopRecorderInstance, updateStatus]);
+  }, [clearTimers, elapsedS, releaseStreams, updateStatus]);
+
+  const reset = useCallback(() => {
+    isStoppingRef.current = true;
+    clearTimers();
+    try {
+      wsRef.current?.close();
+    } catch {
+      // ignore
+    }
+    wsRef.current = null;
+    releaseStreams();
+    finalSegmentsRef.current = [];
+    setFinalSegments([]);
+    setInterimSegments([]);
+    setElapsedS(0);
+    setLatencyMs(null);
+    setError(null);
+    setWarning(null);
+    setIsLive(false);
+    updateStatus("idle");
+  }, [clearTimers, releaseStreams, updateStatus]);
 
   useEffect(() => {
     return () => {
       isStoppingRef.current = true;
       clearTimers();
-      try {
-        recorderRef.current?.stop();
-      } catch {
-        // ignore
-      }
       try {
         wsRef.current?.close();
       } catch {
@@ -639,5 +814,6 @@ export function useMeetingRecorder() {
     latencyMs,
     start,
     stop,
+    reset,
   };
 }
